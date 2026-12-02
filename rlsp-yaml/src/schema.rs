@@ -1108,15 +1108,23 @@ fn is_ssrf_blocked_host(host: &str) -> bool {
 // Schema fetching
 // ──────────────────────────────────────────────────────────────────────────────
 
-/// Build a `ureq` agent with redirect following disabled, timeouts, and an
-/// optional proxy.
+/// Most HTTP redirects one fetch follows. Every target is checked like the
+/// original URL before it is requested.
+const MAX_REDIRECTS: usize = 5;
+
+/// Time budget of one fetch, all of its redirects included.
+const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Build a `ureq` agent with timeouts, an optional proxy, and `ureq`'s own
+/// redirect following disabled: [`fetch_json`] follows redirects itself so
+/// that every target passes the URL guard before it is requested.
 ///
 /// `fetch_json` callers use this helper so agent construction is consistent.
 fn build_agent(proxy: Option<&str>) -> ureq::Agent {
     let mut builder = ureq::Agent::config_builder()
         .max_redirects(0)
         .timeout_connect(Some(std::time::Duration::from_secs(5)))
-        .timeout_global(Some(std::time::Duration::from_secs(15)));
+        .timeout_global(Some(FETCH_TIMEOUT));
     if let Some(url) = proxy {
         // A malformed proxy URL is silently ignored; the agent falls back to
         // direct connections. Intentional: for an LSP server the worst outcome
@@ -1140,10 +1148,18 @@ fn build_agent(proxy: Option<&str>) -> ureq::Agent {
 /// the heap its text deserializes to is estimated from the text and charged
 /// before `serde_json` allocates any of it.
 ///
+/// `url` itself is not checked here: callers validate it first. Redirects
+/// (301, 302, 303, 307, 308) are followed up to [`MAX_REDIRECTS`] times, and
+/// each target must pass [`validate_and_normalize_url`] before it is
+/// requested; see [`redirect_target`]. [`FETCH_TIMEOUT`] bounds the whole
+/// chain, not each request.
+///
 /// # Errors
 ///
 /// - [`SchemaError::FetchFailed`] on network failure, a 4xx/5xx HTTP status,
-///   or a 3xx response (redirects are not followed).
+///   a 3xx status that is not a redirect, a redirect without a usable
+///   `Location`, more than [`MAX_REDIRECTS`] redirects, or running out of time.
+/// - [`SchemaError::UrlNotPermitted`] when a redirect target fails the guard.
 /// - [`SchemaError::ResponseTooLarge`] when the body exceeds `MAX_SCHEMA_BYTES`.
 /// - [`SchemaError::TooLarge`] when the estimate exceeds the `raw` budget.
 /// - [`SchemaError::ParseFailed`] when the body is not valid JSON.
@@ -1152,21 +1168,66 @@ fn fetch_json(
     url: &str,
     raw: Option<&mut Meter>,
 ) -> Result<Value, SchemaError> {
-    let response = agent
-        .get(url)
-        .call()
-        .map_err(|e| SchemaError::FetchFailed(e.to_string()))?;
+    fetch_json_checked(agent, url, raw, validate_and_normalize_url)
+}
 
-    // ureq reports 4xx/5xx as errors itself, so only 2xx and 3xx reach here.
-    // `build_agent` disables redirect following, so a 3xx response comes back
-    // as a success; its body is not a schema.
-    let status = response.status();
-    if status.is_redirection() {
-        return Err(SchemaError::FetchFailed(format!(
-            "HTTP status {}: redirects are not followed",
-            status.as_u16()
-        )));
-    }
+/// [`fetch_json`] with `check_hop` deciding whether a redirect target may be
+/// requested. It returns the URL to request, or the error to fail with.
+fn fetch_json_checked(
+    agent: &ureq::Agent,
+    url: &str,
+    raw: Option<&mut Meter>,
+    check_hop: impl Fn(&str) -> Result<String, SchemaError>,
+) -> Result<Value, SchemaError> {
+    let deadline = std::time::Instant::now() + FETCH_TIMEOUT;
+    let mut current = url.to_owned();
+    let mut redirects = 0;
+    let response = loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(SchemaError::FetchFailed(
+                "timed out while following redirects".to_string(),
+            ));
+        }
+        let response = agent
+            .get(&current)
+            .config()
+            .timeout_global(Some(remaining))
+            .build()
+            .call()
+            .map_err(|e| SchemaError::FetchFailed(e.to_string()))?;
+
+        // ureq reports 4xx/5xx as errors itself, so only 2xx and 3xx reach
+        // here. `build_agent` turns ureq's redirect following off, so a 3xx
+        // response comes back as a success; its body is not a schema.
+        let status = response.status();
+        if !status.is_redirection() {
+            break response;
+        }
+        let code = status.as_u16();
+        if !matches!(code, 301 | 302 | 303 | 307 | 308) {
+            return Err(SchemaError::FetchFailed(format!(
+                "HTTP status {code}: not a redirect"
+            )));
+        }
+        if redirects == MAX_REDIRECTS {
+            return Err(SchemaError::FetchFailed(format!(
+                "HTTP status {code}: more than {MAX_REDIRECTS} redirects"
+            )));
+        }
+        redirects += 1;
+        let location = response
+            .headers()
+            .get(ureq::http::header::LOCATION)
+            .and_then(|value| value.to_str().ok());
+        current = redirect_target(&current, location, &check_hop).map_err(|e| {
+            if let SchemaError::FetchFailed(why) = e {
+                SchemaError::FetchFailed(format!("HTTP status {code}: {why}"))
+            } else {
+                e
+            }
+        })?;
+    };
 
     // Read up to MAX_SCHEMA_BYTES + 1: if more than MAX_SCHEMA_BYTES bytes
     // are available the response is too large and must be rejected.
@@ -1193,6 +1254,47 @@ fn fetch_json(
     serde_json::from_slice(&buf).map_err(|e| SchemaError::ParseFailed(e.to_string()))
 }
 
+/// The URL that a redirect from `from` with the `Location` header `location`
+/// points at, once `check_hop` has accepted it.
+///
+/// A relative `Location` is resolved against `from`. A redirect from `https`
+/// to any other scheme is refused, so a chain never downgrades to plain HTTP.
+/// The error never repeats the `Location` text: the guard's message names only
+/// the parsed scheme or host.
+///
+/// # Errors
+///
+/// - [`SchemaError::FetchFailed`] when `location` is missing or does not
+///   resolve to a URL.
+/// - [`SchemaError::UrlNotPermitted`] for a downgrade from `https`, or when
+///   `check_hop` refuses the target.
+fn redirect_target(
+    from: &str,
+    location: Option<&str>,
+    check_hop: impl Fn(&str) -> Result<String, SchemaError>,
+) -> Result<String, SchemaError> {
+    let location = location.ok_or_else(|| {
+        SchemaError::FetchFailed("redirect without a usable Location".to_string())
+    })?;
+    let base = Url::parse(from)
+        .map_err(|e| SchemaError::FetchFailed(format!("invalid request URL: {e}")))?;
+    let target = base
+        .join(location)
+        .map_err(|_| SchemaError::FetchFailed("redirect to an invalid URL".to_string()))?;
+    if base.scheme() == "https" && target.scheme() != "https" {
+        return Err(SchemaError::UrlNotPermitted(
+            "redirect from https to another scheme is not followed".to_string(),
+        ));
+    }
+    check_hop(target.as_str()).map_err(|e| {
+        if let SchemaError::UrlNotPermitted(why) = e {
+            SchemaError::UrlNotPermitted(format!("redirect target: {why}"))
+        } else {
+            e
+        }
+    })
+}
+
 /// Fetch the JSON document at `url` without parsing it as a schema.
 ///
 /// `url` is validated with [`validate_and_normalize_url`] before any network
@@ -1201,9 +1303,10 @@ fn fetch_json(
 ///
 /// # Errors
 ///
-/// - [`SchemaError::UrlNotPermitted`] when `url` fails the SSRF guard.
+/// - [`SchemaError::UrlNotPermitted`] when `url`, or a redirect target, fails
+///   the SSRF guard.
 /// - [`SchemaError::FetchFailed`] on network failure, a 4xx/5xx HTTP status,
-///   or a 3xx response (redirects are not followed).
+///   or a failed redirect; see [`fetch_json`].
 /// - [`SchemaError::ResponseTooLarge`] when the body exceeds `MAX_SCHEMA_BYTES`.
 /// - [`SchemaError::TooLarge`] when the document would exceed the `raw` budget.
 /// - [`SchemaError::ParseFailed`] when the body is not valid JSON.
@@ -1242,9 +1345,10 @@ fn fetch_document(url: &str, proxy: Option<&str>, raw: &mut Meter) -> Result<Val
 ///
 /// # Errors
 ///
-/// - [`SchemaError::UrlNotPermitted`] when `url` fails the SSRF guard.
+/// - [`SchemaError::UrlNotPermitted`] when `url`, or a redirect target, fails
+///   the SSRF guard.
 /// - [`SchemaError::FetchFailed`] on network failure, a 4xx/5xx HTTP status,
-///   or a 3xx response (redirects are not followed).
+///   or a failed redirect; see [`fetch_json`].
 /// - [`SchemaError::ResponseTooLarge`] when the body exceeds `MAX_SCHEMA_BYTES`.
 /// - [`SchemaError::TooLarge`] when the parse exceeds a memory budget.
 /// - [`SchemaError::ParseFailed`] when the body is not JSON or not a schema.
@@ -1296,7 +1400,8 @@ const SCHEMASTORE_CATALOG_URL: &str = "https://www.schemastore.org/api/json/cata
 /// # Errors
 ///
 /// - [`SchemaError::FetchFailed`] on network failure, a 4xx/5xx HTTP status,
-///   or a 3xx response (redirects are not followed).
+///   or a failed redirect; see [`fetch_json`].
+/// - [`SchemaError::UrlNotPermitted`] when a redirect target fails the SSRF guard.
 /// - [`SchemaError::ResponseTooLarge`] when the body exceeds `MAX_SCHEMA_BYTES`.
 /// - [`SchemaError::ParseFailed`] when the body is not JSON or not a catalog.
 pub fn fetch_schemastore_catalog(proxy: Option<&str>) -> Result<SchemaStoreCatalog, SchemaError> {
@@ -6225,33 +6330,329 @@ mod tests {
         );
     }
 
-    // max_redirects(0): ureq hands back the 3xx response; fetch_json must fail
-    // on it without following the Location or using its body.
+    // ── Redirects ────────────────────────────────────────────────────────────
+
+    /// One route of a [`RoutedServer`]: path, status, headers, body.
+    type Route<'a> = (&'a str, u16, &'a [(&'a str, &'a str)], &'a [u8]);
+
+    /// A loopback HTTP server that answers each path with its own canned
+    /// response, `404` for any other path, and records the paths it saw.
+    /// `BASE_URL` in a header value is replaced by the server's `http://host:port`.
+    struct RoutedServer {
+        base: String,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl RoutedServer {
+        fn start(routes: &[Route<'_>]) -> Self {
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", server.server_addr().to_ip().unwrap());
+            let routes: Vec<(String, u16, Vec<tiny_http::Header>, Vec<u8>)> = routes
+                .iter()
+                .map(|(path, status, headers, body)| {
+                    let headers = headers
+                        .iter()
+                        .map(|(k, v)| {
+                            let v = v.replace("BASE_URL", &base);
+                            tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()).unwrap()
+                        })
+                        .collect();
+                    ((*path).to_string(), *status, headers, body.to_vec())
+                })
+                .collect();
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+            let (thread_seen, thread_stop) = (seen.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !thread_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let Ok(Some(req)) = server.recv_timeout(std::time::Duration::from_millis(50))
+                    else {
+                        continue;
+                    };
+                    let path = req.url().to_string();
+                    thread_seen.lock().unwrap().push(path.clone());
+                    let (status, headers, body) = routes
+                        .iter()
+                        .find(|(p, ..)| *p == path)
+                        .map_or((404, Vec::new(), Vec::new()), |(_, s, h, b)| {
+                            (*s, h.clone(), b.clone())
+                        });
+                    let len = body.len();
+                    let response = tiny_http::Response::new(
+                        tiny_http::StatusCode(status),
+                        headers,
+                        std::io::Cursor::new(body),
+                        Some(len),
+                        None,
+                    );
+                    let _ = req.respond(response);
+                }
+            });
+
+            Self { base, seen, stop }
+        }
+
+        fn url(&self, path: &str) -> String {
+            format!("{}{path}", self.base)
+        }
+
+        fn seen(&self) -> Vec<String> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for RoutedServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Hop check for loopback test servers: accepts every target unchanged.
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "must match the hop-check signature"
+    )]
+    fn any_hop(url: &str) -> Result<String, SchemaError> {
+        Ok(url.to_string())
+    }
+
+    const SCHEMA_BODY: &[u8] = br#"{"type":"object"}"#;
+
     #[rstest]
     #[case::moved_permanently(301)]
     #[case::found(302)]
+    #[case::see_other(303)]
     #[case::temporary_redirect(307)]
     #[case::permanent_redirect(308)]
-    fn fetch_json_rejects_redirect_without_following(#[case] status: u16) {
-        let server = CannedServer::start(
-            status,
-            &[
-                ("Location", "/redirected-CANARY"),
-                ("Content-Type", "application/json"),
-            ],
-            br#"{"type":"object"}"#.to_vec(),
-            false,
-        );
+    fn fetch_json_follows_each_redirect_status(#[case] status: u16) {
+        let server = RoutedServer::start(&[
+            ("/schema.json", status, &[("Location", "/moved.json")], b""),
+            ("/moved.json", 200, &[], SCHEMA_BODY),
+        ]);
 
-        let result = fetch_json(&build_agent(None), &server.url, None);
+        let value = fetch_json_checked(
+            &build_agent(None),
+            &server.url("/schema.json"),
+            None,
+            any_hop,
+        )
+        .expect("redirected schema must load");
+
+        assert_eq!(value, json!({"type": "object"}));
+        assert_eq!(server.seen(), ["/schema.json", "/moved.json"]);
+    }
+
+    #[test]
+    fn fetch_json_follows_relative_and_absolute_locations() {
+        let server = RoutedServer::start(&[
+            ("/a/schema.json", 301, &[("Location", "next.json")], b""),
+            (
+                "/a/next.json",
+                302,
+                &[("Location", "BASE_URL/b/final.json")],
+                b"",
+            ),
+            ("/b/final.json", 200, &[], SCHEMA_BODY),
+        ]);
+
+        let value = fetch_json_checked(
+            &build_agent(None),
+            &server.url("/a/schema.json"),
+            None,
+            any_hop,
+        )
+        .expect("chain must load");
+
+        assert_eq!(value, json!({"type": "object"}));
+        assert_eq!(
+            server.seen(),
+            ["/a/schema.json", "/a/next.json", "/b/final.json"]
+        );
+    }
+
+    /// A chain of `hops` redirects, `/r0` → `/r1` → … → `/r{hops}`, which serves
+    /// the schema.
+    fn redirect_chain(hops: usize) -> RoutedServer {
+        let paths: Vec<String> = (0..=hops).map(|i| format!("/r{i}")).collect();
+        let locations: Vec<[(&str, &str); 1]> = paths
+            .iter()
+            .skip(1)
+            .map(|next| [("Location", next.as_str())])
+            .collect();
+        let mut routes: Vec<Route<'_>> = paths
+            .iter()
+            .zip(&locations)
+            .map(|(path, location)| (path.as_str(), 302, &location[..], &b""[..]))
+            .collect();
+        routes.push((paths[hops].as_str(), 200, &[], SCHEMA_BODY));
+        RoutedServer::start(&routes)
+    }
+
+    #[test]
+    fn fetch_json_follows_exactly_max_redirects() {
+        let server = redirect_chain(MAX_REDIRECTS);
+
+        let value = fetch_json_checked(&build_agent(None), &server.url("/r0"), None, any_hop)
+            .expect("a chain of MAX_REDIRECTS must load");
+
+        assert_eq!(value, json!({"type": "object"}));
+        assert_eq!(server.seen().len(), MAX_REDIRECTS + 1);
+    }
+
+    #[test]
+    fn fetch_json_stops_after_max_redirects() {
+        let server = redirect_chain(MAX_REDIRECTS + 1);
+
+        let result = fetch_json_checked(&build_agent(None), &server.url("/r0"), None, any_hop);
 
         let Err(SchemaError::FetchFailed(msg)) = result else {
             panic!("expected FetchFailed, got {result:?}");
         };
-        assert!(msg.contains(&status.to_string()), "got: {msg}");
-        assert!(msg.contains("redirects are not followed"), "got: {msg}");
+        assert!(msg.contains("more than 5 redirects"), "got: {msg}");
+        let seen = server.seen();
+        assert_eq!(seen.len(), MAX_REDIRECTS + 1, "requests sent: {seen:?}");
+        assert!(
+            !seen.contains(&format!("/r{}", MAX_REDIRECTS + 1)),
+            "{seen:?}"
+        );
+    }
+
+    #[test]
+    fn fetch_json_stops_a_redirect_loop() {
+        let server = RoutedServer::start(&[("/loop", 302, &[("Location", "/loop")], b"")]);
+
+        let result = fetch_json_checked(&build_agent(None), &server.url("/loop"), None, any_hop);
+
+        assert!(
+            matches!(&result, Err(SchemaError::FetchFailed(msg)) if msg.contains("redirects")),
+            "got {result:?}"
+        );
+        assert_eq!(server.seen().len(), MAX_REDIRECTS + 1);
+    }
+
+    // The production hop check is `validate_and_normalize_url`: a redirect
+    // to a blocked host or scheme fails before any request is sent to it, and
+    // the error does not repeat the Location's path.
+    #[rstest]
+    #[case::loopback("BASE_URL/redirected-CANARY")]
+    #[case::localhost("http://localhost/redirected-CANARY")]
+    #[case::link_local_metadata("http://169.254.169.254/redirected-CANARY")]
+    #[case::private("http://10.0.0.1/redirected-CANARY")]
+    #[case::file_scheme("file:///etc/redirected-CANARY")]
+    #[case::data_scheme("data:application/json,redirected-CANARY")]
+    fn fetch_json_refuses_redirect_to_blocked_target(#[case] location: &str) {
+        let server = RoutedServer::start(&[
+            ("/schema.json", 302, &[("Location", location)], b""),
+            ("/redirected-CANARY", 200, &[], SCHEMA_BODY),
+        ]);
+
+        let result = fetch_json(&build_agent(None), &server.url("/schema.json"), None);
+
+        let Err(SchemaError::UrlNotPermitted(msg)) = result else {
+            panic!("expected UrlNotPermitted, got {result:?}");
+        };
+        assert!(msg.starts_with("redirect target:"), "got: {msg}");
         assert!(!msg.contains("CANARY"), "Location leaked into error: {msg}");
-        assert_eq!(server.seen(), ["/schema.json"], "redirect was followed");
+        assert_eq!(
+            server.seen(),
+            ["/schema.json"],
+            "blocked target was requested"
+        );
+    }
+
+    #[test]
+    fn fetch_json_rejects_redirect_without_location() {
+        let server = RoutedServer::start(&[("/schema.json", 301, &[], b"")]);
+
+        let result = fetch_json_checked(
+            &build_agent(None),
+            &server.url("/schema.json"),
+            None,
+            any_hop,
+        );
+
+        assert!(
+            matches!(&result, Err(SchemaError::FetchFailed(msg)) if msg.contains("301") && msg.contains("Location")),
+            "got {result:?}"
+        );
+    }
+
+    // 300 and 304 are 3xx statuses but not redirects to follow; the body is
+    // not used either.
+    #[rstest]
+    #[case::multiple_choices(300)]
+    #[case::not_modified(304)]
+    fn fetch_json_does_not_follow_other_3xx(#[case] status: u16) {
+        let server = RoutedServer::start(&[
+            (
+                "/schema.json",
+                status,
+                &[("Location", "/moved.json")],
+                SCHEMA_BODY,
+            ),
+            ("/moved.json", 200, &[], SCHEMA_BODY),
+        ]);
+
+        let result = fetch_json_checked(
+            &build_agent(None),
+            &server.url("/schema.json"),
+            None,
+            any_hop,
+        );
+
+        assert!(
+            matches!(&result, Err(SchemaError::FetchFailed(msg)) if msg.contains(&status.to_string())),
+            "got {result:?}"
+        );
+        assert_eq!(server.seen(), ["/schema.json"]);
+    }
+
+    #[rstest]
+    #[case::relative_path(
+        "https://example.com/a/s.json",
+        "b.json",
+        "https://example.com/a/b.json"
+    )]
+    #[case::absolute_path(
+        "https://example.com/a/s.json",
+        "/b.json",
+        "https://example.com/b.json"
+    )]
+    #[case::scheme_relative(
+        "https://example.com/s.json",
+        "//cdn.example.org/s.json",
+        "https://cdn.example.org/s.json"
+    )]
+    #[case::http_to_https(
+        "http://example.com/s.json",
+        "https://example.com/s.json",
+        "https://example.com/s.json"
+    )]
+    fn redirect_target_resolves_location(
+        #[case] from: &str,
+        #[case] location: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(
+            redirect_target(from, Some(location), any_hop).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn redirect_target_refuses_https_downgrade() {
+        let result = redirect_target(
+            "https://json.example.com/s.json",
+            Some("http://json.example.com/s.json"),
+            any_hop,
+        );
+
+        assert!(
+            matches!(&result, Err(SchemaError::UrlNotPermitted(msg)) if msg.contains("https")),
+            "got {result:?}"
+        );
     }
 
     #[rstest]
@@ -6274,6 +6675,11 @@ mod tests {
         assert!(
             !msg.contains("CANARY-7f3a"),
             "body leaked into error: {msg}"
+        );
+        assert_eq!(
+            server.seen(),
+            ["/schema.json"],
+            "an error status is not retried"
         );
     }
 

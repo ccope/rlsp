@@ -733,7 +733,7 @@ Schemas are fetched over HTTP/HTTPS and cached in memory for the session.
 - Maximum URL length: 2048 characters
 - Maximum response size: 5 MiB
 - Maximum JSON nesting depth: 50
-- Redirects: disabled
+- Redirects: up to 5. Each target must pass the same checks as the original URL (scheme, length, and the SSRF guard below) before it is requested, a redirect from `https` to another scheme is refused, and the 15-second total timeout covers the whole chain
 - Connection timeout: 5 seconds
 - Total request timeout: 15 seconds
 
