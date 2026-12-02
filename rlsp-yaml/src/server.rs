@@ -52,6 +52,10 @@ const DEFAULT_KUBERNETES_VERSION: &str = "master";
 /// request carries no tab size.
 const CODE_ACTION_TAB_WIDTH: usize = 2;
 
+/// Whether this build formats: off without the `formatting` feature, and then
+/// no formatting request is advertised or gets an edit, whatever the settings.
+const FORMATTING: bool = cfg!(feature = "formatting");
+
 /// Longest rejected setting value echoed into a client log message, in
 /// characters: a rejected `kubernetesVersion` string and any rejected text a
 /// settings reader reports.
@@ -864,11 +868,13 @@ impl Backend {
             code_lens_provider: Some(CodeLensOptions {
                 resolve_provider: Some(false),
             }),
-            document_formatting_provider: Some(OneOf::Left(true)),
-            document_range_formatting_provider: Some(OneOf::Left(true)),
-            document_on_type_formatting_provider: Some(DocumentOnTypeFormattingOptions {
-                first_trigger_character: "\n".to_string(),
-                more_trigger_character: None,
+            document_formatting_provider: FORMATTING.then_some(OneOf::Left(true)),
+            document_range_formatting_provider: FORMATTING.then_some(OneOf::Left(true)),
+            document_on_type_formatting_provider: FORMATTING.then(|| {
+                DocumentOnTypeFormattingOptions {
+                    first_trigger_character: "\n".to_string(),
+                    more_trigger_character: None,
+                }
             }),
             semantic_tokens_provider: Some(
                 SemanticTokensServerCapabilities::SemanticTokensOptions(SemanticTokensOptions {
@@ -1010,6 +1016,17 @@ impl Backend {
         } else {
             crate::editing::editor_config::EditorConfigSettings::default()
         }
+    }
+
+    /// Whether a formatting request gets edits: the build formats (see
+    /// [`FORMATTING`]) and `formatEnable` is not off.
+    fn formatting_enabled(&self) -> bool {
+        FORMATTING
+            && self
+                .settings
+                .lock()
+                .ok()
+                .is_none_or(|s| s.format_enable.unwrap_or(true))
     }
 
     /// The formatter options for the document `text` at `uri`.
@@ -1491,12 +1508,7 @@ impl LanguageServer for Backend {
     async fn formatting(&self, params: DocumentFormattingParams) -> Result<Option<Vec<TextEdit>>> {
         let uri = params.text_document.uri;
 
-        if !self
-            .settings
-            .lock()
-            .ok()
-            .is_none_or(|s| s.format_enable.unwrap_or(true))
-        {
+        if !self.formatting_enabled() {
             return Ok(None);
         }
 
@@ -1524,12 +1536,7 @@ impl LanguageServer for Backend {
     ) -> Result<Option<Vec<TextEdit>>> {
         let uri = params.text_document.uri;
 
-        if !self
-            .settings
-            .lock()
-            .ok()
-            .is_none_or(|s| s.format_enable.unwrap_or(true))
-        {
+        if !self.formatting_enabled() {
             return Ok(None);
         }
 
@@ -1565,12 +1572,7 @@ impl LanguageServer for Backend {
     ) -> Result<Option<Vec<TextEdit>>> {
         let uri = params.text_document_position.text_document.uri;
 
-        if !self
-            .settings
-            .lock()
-            .ok()
-            .is_none_or(|s| s.format_enable.unwrap_or(true))
-        {
+        if !self.formatting_enabled() {
             return Ok(None);
         }
 
@@ -2405,6 +2407,88 @@ mod tests {
             caps.document_range_formatting_provider.is_some(),
             "capabilities should include document_range_formatting_provider"
         );
+    }
+
+    #[cfg(not(feature = "formatting"))]
+    #[test]
+    fn should_not_advertise_formatting_without_the_feature() {
+        let caps = Backend::capabilities();
+        assert!(caps.document_formatting_provider.is_none());
+        assert!(caps.document_range_formatting_provider.is_none());
+        assert!(caps.document_on_type_formatting_provider.is_none());
+    }
+
+    #[cfg(not(feature = "formatting"))]
+    #[tokio::test]
+    async fn formatting_gives_no_edits_without_the_feature_even_when_enabled() {
+        let (service, _) = tower_lsp::LspService::new(Backend::new);
+        let backend = service.inner();
+        if let Ok(mut settings) = backend.settings.lock() {
+            settings.format_enable = Some(true);
+        }
+        let uri = Url::parse("file:///test.yaml").unwrap();
+        // Unformatted on every line, and a newline for on-type formatting.
+        let text = "a:  1\nb:\n";
+        if let Ok(mut store) = backend.document_store.lock() {
+            store.open(uri.clone(), text.to_string(), DEFAULT_MAX_NESTING_DEPTH);
+        }
+        let options = FormattingOptions {
+            tab_size: 2,
+            insert_spaces: true,
+            ..FormattingOptions::default()
+        };
+        let whole = Range {
+            start: Position {
+                line: 0,
+                character: 0,
+            },
+            end: Position {
+                line: 2,
+                character: 0,
+            },
+        };
+
+        let full = LanguageServer::formatting(
+            backend,
+            DocumentFormattingParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                options: options.clone(),
+                work_done_progress_params: WorkDoneProgressParams::default(),
+            },
+        )
+        .await
+        .unwrap();
+        let range = LanguageServer::range_formatting(
+            backend,
+            DocumentRangeFormattingParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                range: whole,
+                options: options.clone(),
+                work_done_progress_params: WorkDoneProgressParams::default(),
+            },
+        )
+        .await
+        .unwrap();
+        let on_type = LanguageServer::on_type_formatting(
+            backend,
+            DocumentOnTypeFormattingParams {
+                text_document_position: tower_lsp::lsp_types::TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier { uri },
+                    position: Position {
+                        line: 2,
+                        character: 0,
+                    },
+                },
+                ch: "\n".to_string(),
+                options,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(full, None);
+        assert_eq!(range, None);
+        assert_eq!(on_type, None);
     }
 
     // ---- Range formatting handler ----

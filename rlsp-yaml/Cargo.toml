@@ -15,6 +15,13 @@ exclude = ["tests/fixtures/schemas/"]
 [lints]
 workspace = true
 
+[features]
+default = ["formatting"]
+# Document, range and on-type formatting. Without it (`--no-default-features`)
+# the server does not advertise them or answer them, whatever `formatEnable`
+# says; code actions still lay out the YAML they rewrite.
+formatting = []
+
 [dependencies]
 rlsp-fmt = { version = "0.1.9", path = "../rlsp-fmt" }
 rlsp-yaml-parser = { version = "0.11", path = "../rlsp-yaml-parser" }
